@@ -12,14 +12,17 @@ permissions:
 
 jobs:
   pytest:
+    # Unit tests and the end-to-end test run offline (LLM and FDC stubbed).
+    # The live FDC protocol tests run too when the MY_KEY secret is available;
+    # on pull requests from forks the secret is empty and those tests are skipped.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache: pip
 
       - name: Install dependencies
@@ -27,7 +30,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run unit tests
+      - name: Run tests
         run: pytest -v
         env:
           MY_KEY: ${{ secrets.MY_KEY }}

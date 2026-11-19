@@ -1,23 +1,114 @@
-# usda-food-search-protocol
-
-This repository holds unit tests for the **USDA FoodData Central API – Food Search** atomic protocol (`GET /foods/search`). The protocol provides programmatic access to food search records, descriptions, `fdcId` identifiers, and available nutrient data from the USDA Agricultural Research Service.
-
-## Contract
-
-| | Type | Description |
-|---|---|---|
-| **Input** | `str` | Food search query string (e.g., `"cheddar cheese"`, `"apple"`) |
-| **Output** | `JSON object` | Contains matching food records list (`foods`), total hit counts, and nutrient information |
-
-```python
-params = {"api_key": API_KEY, "query": "cheddar cheese", "pageSize": 1}
-response = requests.get("[https://api.nal.usda.gov/fdc/v1/foods/search](https://api.nal.usda.gov/fdc/v1/foods/search)", params=params)
-data = response.json()
-
-## Wire diagram
-The USDA FoodData Central API search protocol acts as the initial data-fetching layer for retrieving nutritional profiles and food descriptions.
-![Workflow wire diagram](docs/wire_diagram.png)
-
-[![tests](https://github.com/RCarrera-695/final-project/actions/workflows/tests.yml/badge.svg)](https://github.com/RCarrera-695/final-project/actions/workflows/tests.yml)
+# meal-coach
 
 [![tests](https://github.com/RCarrera-695/usda-fooddata-tests/actions/workflows/test.yml/badge.svg)](https://github.com/RCarrera-695/usda-fooddata-tests/actions/workflows/test.yml)
+
+An agentic workflow that takes a parent's description of what their child likes to eat and suggests healthier swaps, each tied to the Dietary Guidelines for Americans, 2025-2030. It is a course project for EPID 695/895, Agentic AI in Healthcare and Public Health (CUNY SPH).
+
+**This is a teaching project. Its suggestions are not medical or dietary advice.**
+
+## How it works
+
+![Workflow wire diagram](docs/wire_diagram.png)
+
+The parent gives the child's age (2 to 10) and lists the foods the child likes. An LLM splits the text into separate foods. Each food is looked up in USDA FoodData Central for sodium, sugars and saturated fat. The workflow then selects the Dietary Guidelines entries that apply to this child and these foods, and an LLM proposes swaps that must cite those entries by id. A rule check rejects any swap that names a food the parent did not list, cites nothing, or cites an id that was not provided. Rejected swaps go back to the LLM with the reason, up to three attempts. Only verified swaps are shown, with the guideline wording they cite.
+
+The workflow is agentic because an LLM processes text inside two components (Identify components and Suggest alternatives). Nothing the LLM writes is shown unless it passes the verification step. Nothing is written to disk.
+
+## Components
+
+| Component | Type | File | Input → output |
+|---|---|---|---|
+| Identify components | Disposable component (LLM) | `components/identify_components.py`, `prompts/identify_components.txt` | meal text `str` → food names `list[str]` |
+| FDC search | Atomic protocol: [USDA FoodData Central, Food Search](https://fdc.nal.usda.gov/api-guide) (`GET /foods/search`) | glue (`fdc_search`) | food name `str` → JSON search response |
+| Summarize nutrients | Disposable component | `components/summarize_nutrients.py` | search response → top hit with energy, sodium, sugars, saturated fat per 100 g, or `None` |
+| Retrieve guidelines | Disposable component | `components/retrieve_guidelines.py`, `data/dietary_guidelines.json` | foods, nutrients, age, guideline entries → entries that apply |
+| Suggest alternatives | Disposable component (LLM) | `components/suggest_alternatives.py`, `prompts/suggest_alternatives.txt` | age, foods, nutrients, entries, feedback → swaps citing entry ids |
+| Verify recommendations | Disposable component (rule check) | `components/verify_recommendations.py` | swaps, foods, entries → (verified, rejected with reasons) |
+| Display recommendations | Disposable component | `components/render_recommendations.py` | verified swaps → text for the parent |
+
+Both LLM components call Gemma through `components/llm.py`.
+
+- **The atomic protocol** is a cited, reusable tool. Its unit tests (`tests/test_fdc_search.py`) define the exact call the glue makes.
+- **Disposable components** were written for this workflow. The glue calls them and never rewrites them.
+- **The glue** (`meal_coach.py`) is the only code a coding agent writes from `WORKFLOW.md`.
+
+## Setup
+
+You need Python 3.12 and [Ollama](https://ollama.com/download).
+
+```bash
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+ollama pull gemma3:4b
+export MY_KEY=your_fdc_api_key   # Windows PowerShell: $env:MY_KEY="your_fdc_api_key"
+```
+
+Get a free FoodData Central API key at https://fdc.nal.usda.gov/api-key-signup.
+
+## Running the workflow
+
+```bash
+python meal_coach.py
+```
+
+To replay the synthetic test session instead:
+
+```bash
+python meal_coach.py < tests/data/test_session.txt                    # macOS, Linux
+Get-Content tests/data/test_session.txt | python meal_coach.py        # Windows PowerShell
+```
+
+Settings, all optional:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `MY_KEY` | (none) | FoodData Central API key. Required unless `MC_FDC=stub`. |
+| `MC_MODEL` | `gemma3:4b` | Ollama model tag |
+| `OLLAMA_HOST` | `http://localhost:11434` | Ollama server address |
+| `MC_LLM` | (unset) | `stub` replaces Gemma with fixed replies, for testing without Ollama |
+| `MC_FDC` | (unset) | `stub` replaces the FDC call with synthetic responses from `tests/data/fdc_stub.json` |
+
+## Running the tests
+
+```bash
+pytest -v
+```
+
+Everything runs offline with the LLM and FDC stubbed, except `tests/test_fdc_search.py`, which calls the real USDA API. Those live tests are skipped unless `MY_KEY` is set.
+
+| Test file | Covers |
+|---|---|
+| `test_fdc_search.py` | FDC search protocol: ordinary query, data-type filter, sorting, pagination, nutrient fields, empty result, invalid key, missing query, and a weekly drift check on the result count |
+| `test_components.py` | All six disposable components and the LLM call: input checks, stub replies, JSON parsing, prompt contents, retrieval by age and food, rejection reasons, and one expected limitation of Verify |
+| `test_end_to_end.py` | The whole workflow on the synthetic session, including the retry after a rejected swap, the age check, the no-data note and an empty meal |
+
+GitHub Actions runs every test on each push and pull request, and every Monday. The live FDC tests use the repository secret `MY_KEY`.
+
+## Regenerating the glue
+
+`WORKFLOW.md` is a complete set of instructions for a coding agent. Given only `WORKFLOW.md` and the wire diagram, a fresh LLM session should write `meal_coach.py`, and the regenerated file must pass `pytest -v`. **Not yet verified with a fresh session.**
+
+## Data
+
+- `data/dietary_guidelines.json`: 12 excerpts from the Dietary Guidelines for Americans, 2025-2030, each with an id, topic, age range and section. Some are exact quotes and some are paraphrases (flagged `exact_quote`). To be checked against the official document before the final submission.
+- `tests/data/fdc_stub.json`: **synthetic** nutrient values for offline tests. They are not real USDA data.
+- `tests/data/test_session.txt`: one synthetic session (age 6; chicken nuggets, French fries, a soda).
+
+## Known limitations
+
+- **Verify checks that a citation exists, not that it fits.** A swap that cites a real but irrelevant guideline id still passes (tested in `test_verify_does_not_check_relevance_of_the_citation`).
+- **The FDC lookup takes the top search hit.** For a name like "nuggets" that may be a branded product that differs from what the child eats, and the values are per 100 g, not per serving.
+- **Retrieval uses rough thresholds and keywords** (sodium 400 mg, sugars 10 g, saturated fat 5 g per 100 g; words such as "soda" or "fries"). They are screens chosen for this project, not values from the Guidelines.
+- **Total sugars are used where added sugars are not reported**, so fruit and plain milk can be flagged for sugar.
+- **Ages 2 to 10 only**, because that is the range of the guideline excerpts included so far. Ages 2 to 4 have fewer excerpts (no whole-foods or dairy entry yet), so some meals get no verified swaps for them.
+- **Allergies, medical conditions and cultural food needs are not asked about.** The opening and closing messages say so.
+- **English only, command line only.**
+- **The LLM can misread the parent's text** (it is shown back to the parent) and can propose weak swaps. Only the rule check stands between its output and the parent.
+- **Live runs with Gemma have not yet been tested.** The tests stub the model.
+
+## Citations
+
+- U.S. Department of Health and Human Services and U.S. Department of Agriculture (2026). *Dietary Guidelines for Americans, 2025-2030*. (Add the URL of the copy you used.)
+- U.S. Department of Agriculture, Agricultural Research Service. FoodData Central API Guide. OpenAPI specification version 1.0.1. https://fdc.nal.usda.gov/api-guide
+- Gemma Team, Google DeepMind (2025). Gemma 3 technical report. arXiv:2503.19786.
